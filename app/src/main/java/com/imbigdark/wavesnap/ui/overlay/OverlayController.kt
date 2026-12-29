@@ -102,7 +102,7 @@ class OverlayController(
                             val started = StickerExporter.startStickerDrag(targetView, bmp)
                             if (started) dismiss()
                         },
-                        onSelectTextLine = { line -> uiState = uiState?.copy(selectedTextLine = line) },
+                        onSelectTextLines = { lines -> uiState = uiState?.copy(selectedTextLines = lines) },
                         onSelectCode = { code -> uiState = uiState?.copy(selectedCode = code) },
                         onCopyText = { text -> StickerExporter.copyText(context, text) },
                         onShareText = { text ->
@@ -158,7 +158,7 @@ class OverlayController(
                     }.getOrElse { false to "${it.javaClass.simpleName}: ${it.message}" }
                 }
                 val hint = when {
-                    ready -> "Tap any object or text"
+                    ready -> "Tap object · Hold text to select"
                     errMsg == "MODEL_MISSING" -> "Download MagicTouch in app to lift objects"
                     errMsg != null -> "MagicTouch error: $errMsg"
                     else -> "MagicTouch unavailable"

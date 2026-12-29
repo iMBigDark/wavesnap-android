@@ -5,6 +5,11 @@
 -dontwarn com.google.mediapipe.**
 -dontwarn com.google.ai.edge.**
 
+# Google Flogger uses caller stack walking in Graph.<clinit>; obfuscating it throws IllegalStateException
+-keep class com.google.common.flogger.** { *; }
+-keepnames class com.google.common.flogger.**
+-dontwarn com.google.common.flogger.**
+
 # Tesseract4Android JNI
 -keep class com.googlecode.tesseract.android.** { *; }
 -keep class com.googlecode.leptonica.android.** { *; }

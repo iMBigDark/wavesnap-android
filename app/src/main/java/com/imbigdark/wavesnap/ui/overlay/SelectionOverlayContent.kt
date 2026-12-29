@@ -11,6 +11,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -39,6 +40,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -50,9 +55,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -67,9 +74,11 @@ import com.imbigdark.wavesnap.ml.CoordinateMapper
 import com.imbigdark.wavesnap.ml.DetectedCode
 import com.imbigdark.wavesnap.ml.DetectedTextLine
 import com.imbigdark.wavesnap.ml.LinkExtractor
+import com.imbigdark.wavesnap.ml.PersianTextNormalizer
 import com.imbigdark.wavesnap.ml.SubjectResult
 import com.imbigdark.wavesnap.ui.theme.WaveCyan
-import com.imbigdark.wavesnap.ui.theme.WaveViolet
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 data class OverlayUiState(
@@ -81,7 +90,7 @@ data class OverlayUiState(
     val brushKind: BrushKind = BrushKind.POSITIVE,
     val subjectResult: SubjectResult? = null,
     val textLines: List<DetectedTextLine> = emptyList(),
-    val selectedTextLine: DetectedTextLine? = null,
+    val selectedTextLines: List<DetectedTextLine> = emptyList(),
     val codes: List<DetectedCode> = emptyList(),
     val selectedCode: DetectedCode? = null,
     val statusHint: String? = null,
@@ -97,7 +106,7 @@ fun SelectionOverlayContent(
     onSaveSticker: (Bitmap) -> Unit,
     onCopySticker: (Bitmap) -> Unit,
     onDragSticker: (Bitmap) -> Unit,
-    onSelectTextLine: (DetectedTextLine?) -> Unit,
+    onSelectTextLines: (List<DetectedTextLine>) -> Unit,
     onSelectCode: (DetectedCode?) -> Unit,
     onCopyText: (String) -> Unit,
     onShareText: (String) -> Unit,
@@ -105,6 +114,8 @@ fun SelectionOverlayContent(
     onClose: () -> Unit,
 ) {
     val safeInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout).asPaddingValues()
+    val haptics = LocalHapticFeedback.current
+    var dragAnchorY by remember { mutableStateOf<Float?>(null) }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val density = LocalDensity.current
@@ -112,81 +123,107 @@ fun SelectionOverlayContent(
         val viewH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
         val bmpW = state.screenshot.width.coerceAtLeast(1)
         val bmpH = state.screenshot.height.coerceAtLeast(1)
+        val scaleX = viewW / bmpW.toFloat()
+        val scaleY = viewH / bmpH.toFloat()
 
-        // 1. Frozen screenshot background with tap-to-lift subject gesture
+        fun findLineAt(offset: Offset): DetectedTextLine? {
+            val bx = offset.x / scaleX
+            val by = offset.y / scaleY
+            return state.textLines.firstOrNull { line ->
+                bx >= (line.bounds.left - 12) &&
+                    bx <= (line.bounds.right + 12) &&
+                    by >= (line.bounds.top - 10) &&
+                    by <= (line.bounds.bottom + 10)
+            }
+        }
+
+        fun selectLinesInRange(startY: Float, endY: Float): List<DetectedTextLine> {
+            val topB = min(startY, endY) / scaleY
+            val bottomB = max(startY, endY) / scaleY
+            return state.textLines
+                .filter { line -> line.bounds.bottom >= topB && line.bounds.top <= bottomB }
+                .sortedBy { it.bounds.top }
+        }
+
+        // 1. Clean, unobstructed screenshot with PDF-style text selection (long-press/drag) & tap-to-lift objects
         Image(
             bitmap = state.screenshot.asImageBitmap(),
             contentDescription = null,
             contentScale = ContentScale.FillBounds,
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(state.screenshot) {
-                    detectTapGestures { offset ->
-                        val (nx, ny) = CoordinateMapper.toNormalized(
-                            x = offset.x,
-                            y = offset.y,
-                            width = viewW.roundToInt(),
-                            height = viewH.roundToInt(),
-                        )
-                        onSelectTextLine(null)
-                        onSelectCode(null)
-                        onTapPoint(nx, ny)
-                    }
+                .pointerInput(state.screenshot, state.textLines) {
+                    detectTapGestures(
+                        onTap = { offset ->
+                            val hitLine = findLineAt(offset)
+                            if (state.selectedTextLines.isNotEmpty() || state.selectedCode != null) {
+                                // Clear active text/QR selection cleanly on tap outside, or open tapped link line
+                                onSelectCode(null)
+                                if (hitLine != null && hitLine.links.isNotEmpty()) {
+                                    onSelectTextLines(listOf(hitLine))
+                                } else {
+                                    onSelectTextLines(emptyList())
+                                }
+                            } else {
+                                // Single tap lifts objects seamlessly (MagicTouch v2)
+                                val (nx, ny) = CoordinateMapper.toNormalized(
+                                    x = offset.x,
+                                    y = offset.y,
+                                    width = viewW.roundToInt(),
+                                    height = viewH.roundToInt(),
+                                )
+                                onTapPoint(nx, ny)
+                            }
+                        },
+                    )
+                }
+                .pointerInput(state.screenshot, state.textLines) {
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = { offset ->
+                            val hitLine = findLineAt(offset)
+                            if (hitLine != null) {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                dragAnchorY = offset.y
+                                onSelectCode(null)
+                                onClearSubject()
+                                onSelectTextLines(listOf(hitLine))
+                            } else {
+                                dragAnchorY = null
+                            }
+                        },
+                        onDrag = { change, _ ->
+                            val anchor = dragAnchorY ?: return@detectDragGesturesAfterLongPress
+                            change.consume()
+                            val range = selectLinesInRange(anchor, change.position.y)
+                            if (range.isNotEmpty()) {
+                                onSelectTextLines(range)
+                            }
+                        },
+                        onDragEnd = { dragAnchorY = null },
+                        onDragCancel = { dragAnchorY = null },
+                    )
                 },
         )
 
-        // 2. Subtle highlight rectangles for detected text lines and links
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val sx = size.width / bmpW.toFloat()
-            val sy = size.height / bmpH.toFloat()
-            state.textLines.forEach { line ->
-                val isSelected = state.selectedTextLine == line
-                val hasLink = line.links.isNotEmpty()
-                val rectLeft = line.bounds.left * sx
-                val rectTop = line.bounds.top * sy
-                val rectW = line.bounds.width * sx
-                val rectH = line.bounds.height * sy
-                val strokeColor = when {
-                    isSelected -> WaveCyan
-                    hasLink -> WaveViolet.copy(alpha = 0.72f)
-                    else -> Color.White.copy(alpha = 0.28f)
+        // 2. Highlight ONLY selected text (PDF / normal text style — zero permanent boxes!)
+        if (state.selectedTextLines.isNotEmpty()) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                state.selectedTextLines.forEach { line ->
+                    val rectLeft = line.bounds.left * scaleX - 4f
+                    val rectTop = line.bounds.top * scaleY - 3f
+                    val rectW = line.bounds.width * scaleX + 8f
+                    val rectH = line.bounds.height * scaleY + 6f
+                    drawRoundRect(
+                        color = WaveCyan.copy(alpha = 0.28f),
+                        topLeft = Offset(rectLeft, rectTop),
+                        size = Size(rectW, rectH),
+                        cornerRadius = CornerRadius(8f, 8f),
+                    )
                 }
-                drawRoundRect(
-                    color = if (isSelected) WaveCyan.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.05f),
-                    topLeft = Offset(rectLeft, rectTop),
-                    size = Size(rectW, rectH),
-                    cornerRadius = CornerRadius(6f, 6f),
-                )
-                drawRoundRect(
-                    color = strokeColor,
-                    topLeft = Offset(rectLeft, rectTop),
-                    size = Size(rectW, rectH),
-                    cornerRadius = CornerRadius(6f, 6f),
-                    style = Stroke(width = if (isSelected) 3f else 1.4f),
-                )
             }
         }
 
-        // 3. Invisible tap targets over detected text lines so Persian/link text can be picked effortlessly
-        state.textLines.forEach { line ->
-            val sx = viewW / bmpW.toFloat()
-            val sy = viewH / bmpH.toFloat()
-            val leftDp = with(density) { (line.bounds.left * sx).toDp() }
-            val topDp = with(density) { (line.bounds.top * sy).toDp() }
-            val wDp = with(density) { (line.bounds.width * sx).coerceAtLeast(36f).toDp() }
-            val hDp = with(density) { (line.bounds.height * sy).coerceAtLeast(28f).toDp() }
-            Box(
-                modifier = Modifier
-                    .offset(x = leftDp, y = topDp)
-                    .size(width = wDp, height = hDp)
-                    .clickable {
-                        onSelectCode(null)
-                        onSelectTextLine(line)
-                    },
-            )
-        }
-
-        // 4. Segmented subject mask overlay + subtle lift border
+        // 3. Segmented subject mask overlay + subtle lift border
         state.subjectResult?.let { subject ->
             Image(
                 bitmap = subject.maskOverlayBitmap.asImageBitmap(),
@@ -209,12 +246,10 @@ fun SelectionOverlayContent(
             }
         }
 
-        // 5. Compact QR / barcode corner badges
+        // 4. Compact QR / barcode corner badges
         state.codes.forEach { code ->
-            val sx = viewW / bmpW.toFloat()
-            val sy = viewH / bmpH.toFloat()
-            val xPx = (code.bounds.left * sx).roundToInt().coerceIn(8, (viewW - 140).roundToInt().coerceAtLeast(8))
-            val yPx = ((code.bounds.top * sy) - 44).roundToInt().coerceAtLeast(16)
+            val xPx = (code.bounds.left * scaleX).roundToInt().coerceIn(8, (viewW - 140).roundToInt().coerceAtLeast(8))
+            val yPx = ((code.bounds.top * scaleY) - 44).roundToInt().coerceAtLeast(16)
             Box(
                 modifier = Modifier
                     .offset { IntOffset(xPx, yPx) }
@@ -223,7 +258,7 @@ fun SelectionOverlayContent(
                     .background(Color(0xDD0B1324))
                     .border(1.dp, WaveCyan.copy(alpha = 0.8f), RoundedCornerShape(999.dp))
                     .clickable {
-                        onSelectTextLine(null)
+                        onSelectTextLines(emptyList())
                         onSelectCode(code)
                     }
                     .padding(horizontal = 10.dp, vertical = 4.dp),
@@ -240,10 +275,10 @@ fun SelectionOverlayContent(
             }
         }
 
-        // 6. Luminous light ripple wave effect (non-obstructing)
+        // 5. Luminous light ripple wave effect (non-obstructing)
         WaveRippleOverlay(enabled = state.settings.waveEnabled)
 
-        // 7. Tiny unobtrusive Close (×) button in user-chosen top corner
+        // 6. Tiny unobtrusive Close (×) button in user-chosen top corner
         val closeAlign = if (state.settings.closeCorner == CloseCorner.TOP_START) {
             Alignment.TopStart
         } else {
@@ -255,7 +290,7 @@ fun SelectionOverlayContent(
                 .align(closeAlign)
                 .padding(safeInsets)
                 .padding(10.dp)
-                .size(44.dp) // Comfortable touch target
+                .size(44.dp)
                 .clickable(onClick = onClose),
         ) {
             Box(
@@ -276,15 +311,15 @@ fun SelectionOverlayContent(
             }
         }
 
-        // 8. Transient micro status hint (e.g. while model loads)
+        // 7. Transient micro status hint
         AnimatedVisibility(
-            visible = state.statusHint != null && state.subjectResult == null && state.selectedTextLine == null && state.selectedCode == null,
+            visible = state.statusHint != null && state.subjectResult == null && state.selectedTextLines.isEmpty() && state.selectedCode == null,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(safeInsets)
-                .padding(bottom = 18.dp),
+                .padding(bottom = 18.dp, start = 16.dp, end = 16.dp),
         ) {
             state.statusHint?.let { hint ->
                 Surface(
@@ -295,13 +330,15 @@ fun SelectionOverlayContent(
                         text = hint,
                         color = Color.White.copy(alpha = 0.9f),
                         fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                     )
                 }
             }
         }
 
-        // 9. Minimal floating pill for lifted subject actions
+        // 8. Minimal floating pill for lifted subject actions
         AnimatedVisibility(
             visible = state.subjectResult != null,
             enter = fadeIn() + scaleIn(initialScale = 0.92f),
@@ -336,9 +373,9 @@ fun SelectionOverlayContent(
             }
         }
 
-        // 10. Compact floating card for selected Persian/Latin text & extracted links
+        // 9. Compact floating card for selected text range (supports RTL Persian & links)
         AnimatedVisibility(
-            visible = state.selectedTextLine != null,
+            visible = state.selectedTextLines.isNotEmpty(),
             enter = fadeIn() + scaleIn(initialScale = 0.94f),
             exit = fadeOut() + scaleOut(targetScale = 0.94f),
             modifier = Modifier
@@ -346,51 +383,56 @@ fun SelectionOverlayContent(
                 .padding(safeInsets)
                 .padding(bottom = 20.dp, start = 14.dp, end = 14.dp),
         ) {
-            state.selectedTextLine?.let { line ->
-                val dir = if (line.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = Color(0xF00E172B),
-                    shadowElevation = 10.dp,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(18.dp)),
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        CompositionLocalProvider(LocalLayoutDirection provides dir) {
-                            SelectionContainer {
-                                Text(
-                                    text = line.text,
-                                    color = Color.White,
-                                    fontSize = 14.sp,
-                                    maxLines = 4,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+            val combinedText = state.selectedTextLines.joinToString("\n") { it.text }
+            val combinedLinks = state.selectedTextLines.flatMap { it.links }.distinctBy { it.launchUri }
+            val isRtl = PersianTextNormalizer.containsPersian(combinedText)
+            val dir = if (isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = Color(0xF00E172B),
+                shadowElevation = 10.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(18.dp)),
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    CompositionLocalProvider(LocalLayoutDirection provides dir) {
+                        SelectionContainer {
+                            Text(
+                                text = combinedText,
+                                color = Color.White,
+                                fontSize = 14.sp,
+                                maxLines = 5,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        ) {
-                            PillAction("Copy") { onCopyText(line.text) }
-                            PillAction("Share") { onShareText(line.text) }
-                            line.links.forEach { link ->
-                                val label = when (link.type) {
-                                    LinkExtractor.LinkType.URL -> "Open URL"
-                                    LinkExtractor.LinkType.EMAIL -> "Email"
-                                    LinkExtractor.LinkType.PHONE -> "Call"
-                                }
-                                PillAction(label) { onOpenUri(link.launchUri) }
-                            }
-                            PillAction("Close") { onSelectTextLine(null) }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        PillAction("Copy") { onCopyText(combinedText) }
+                        PillAction("Share") { onShareText(combinedText) }
+                        if (state.textLines.size > state.selectedTextLines.size) {
+                            PillAction("Select All") { onSelectTextLines(state.textLines) }
                         }
+                        combinedLinks.forEach { link ->
+                            val label = when (link.type) {
+                                LinkExtractor.LinkType.URL -> "Open URL"
+                                LinkExtractor.LinkType.EMAIL -> "Email"
+                                LinkExtractor.LinkType.PHONE -> "Call"
+                            }
+                            PillAction(label) { onOpenUri(link.launchUri) }
+                        }
+                        PillAction("Clear") { onSelectTextLines(emptyList()) }
                     }
                 }
             }
         }
 
-        // 11. Compact floating card for selected QR / barcode
+        // 10. Compact floating card for selected QR / barcode
         AnimatedVisibility(
             visible = state.selectedCode != null,
             enter = fadeIn() + scaleIn(initialScale = 0.94f),

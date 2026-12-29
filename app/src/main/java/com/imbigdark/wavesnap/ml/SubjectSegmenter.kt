@@ -97,23 +97,23 @@ class SubjectSegmenter(
             } else if (localFile != null) {
                 Log.i(TAG, "Loading MagicTouch from ${localFile.absolutePath} (${localFile.length()} bytes) delegate=$delegate")
 
-                // Strategy 1: Zero-copy FileDescriptor
+                // Strategy 1: Zero-copy FileDescriptor (works cleanly with MediaPipe tasks-vision 1.5.0)
                 if (tryCreateWithFd(localFile, mpDelegate)) {
                     activeDelegate = delegate
                     return true
                 }
 
-                // Strategy 2: MappedByteBuffer held alive until close()
-                if (tryCreateWithMappedBuffer(localFile, mpDelegate)) {
-                    activeDelegate = delegate
-                    return true
-                }
-
-                // Strategy 3: Absolute filesystem path
+                // Strategy 2: Absolute filesystem path
                 if (tryCreate("path:${localFile.absolutePath}", mpDelegate) {
                         it.setModelAssetPath(localFile.absolutePath)
                     }
                 ) {
+                    activeDelegate = delegate
+                    return true
+                }
+
+                // Strategy 3: MappedByteBuffer held alive until close()
+                if (tryCreateWithMappedBuffer(localFile, mpDelegate)) {
                     activeDelegate = delegate
                     return true
                 }
