@@ -1,6 +1,7 @@
 package com.imbigdark.wavesnap.ml
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -58,9 +59,12 @@ class ModelManager(private val context: Context) {
 
     fun isMagicTouchBundled(): Boolean = assetExists(MAGIC_TOUCH_SPEC.assetPath)
 
-    fun isMagicTouchReady(): Boolean = isMagicTouchBundled() || magicTouchFile.exists()
+    fun isMagicTouchReady(): Boolean =
+        isMagicTouchBundled() || (magicTouchFile.exists() && magicTouchFile.length() > 0L)
 
-    fun isPersianOcrReady(): Boolean = persianTrainedDataFile.exists() || assetExists(PERSIAN_BEST_SPEC.assetPath)
+    fun isPersianOcrReady(): Boolean =
+        (persianTrainedDataFile.exists() && persianTrainedDataFile.length() > 0L) ||
+            assetExists(PERSIAN_BEST_SPEC.assetPath)
 
     fun getMagicTouchLocalFile(): File? = magicTouchFile.takeIf { it.exists() && it.length() > 0L }
 
@@ -157,6 +161,7 @@ class ModelManager(private val context: Context) {
                     tmpFile.delete()
                 }
                 _downloadState.value = ModelDownloadState.Ready(spec.kind)
+                Log.i("WaveSnapModel", "Ready: ${destination.absolutePath} (${destination.length()} bytes)")
                 return@withContext Result.success(destination)
             } catch (e: Throwable) {
                 lastError = e

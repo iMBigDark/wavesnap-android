@@ -3,6 +3,8 @@ package com.imbigdark.wavesnap.ml
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.os.ParcelFileDescriptor
+import android.util.Log
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.framework.image.ByteBufferExtractor
 import com.google.mediapipe.tasks.components.containers.NormalizedKeypoint
@@ -12,6 +14,7 @@ import com.google.mediapipe.tasks.vision.interactivesegmenter.InteractiveSegment
 import com.google.mediapipe.tasks.vision.interactivesegmenter.InteractiveSegmenterOptions
 import com.google.mediapipe.tasks.vision.interactivesegmenter.Stroke
 import com.imbigdark.wavesnap.data.ComputeDelegate
+import java.io.File
 import java.io.FileInputStream
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
@@ -52,17 +55,29 @@ class SubjectSegmenter(
     private var segmenter: InteractiveSegmenter? = null
     private var activeBitmap: Bitmap? = null
     private var activeDelegate: ComputeDelegate = ComputeDelegate.CPU
+    private var modelBuffer: MappedByteBuffer? = null
+    private var modelPfd: ParcelFileDescriptor? = null
+
+    @Volatile
+    var lastError: String? = null
+        private set
 
     val isReady: Boolean
         get() = segmenter != null
 
     fun ensureInitialized(preferredDelegate: ComputeDelegate): Boolean {
-        if (segmenter != null && activeDelegate == preferredDelegate) return true
+        if (segmenter != null && activeDelegate == preferredDelegate) {
+            lastError = null
+            return true
+        }
         close()
+        lastError = null
 
         val bundledAsset = modelManager.getMagicTouchAssetPathIfBundled()
         val localFile = modelManager.getMagicTouchLocalFile()
         if (bundledAsset == null && localFile == null) {
+            lastError = "MODEL_MISSING"
+            Log.w(TAG, "MagicTouch model not found (no asset and no local file at ${modelManager.magicTouchFile.absolutePath})")
             return false
         }
 
@@ -73,31 +88,102 @@ class SubjectSegmenter(
         }
 
         for (delegate in delegatesToTry) {
-            try {
-                val baseBuilder = BaseOptions.builder()
-                    .setDelegate(if (delegate == ComputeDelegate.GPU) Delegate.GPU else Delegate.CPU)
+            val mpDelegate = if (delegate == ComputeDelegate.GPU) Delegate.GPU else Delegate.CPU
+            if (bundledAsset != null) {
+                if (tryCreate("asset:$bundledAsset", mpDelegate) { it.setModelAssetPath(bundledAsset) }) {
+                    activeDelegate = delegate
+                    return true
+                }
+            } else if (localFile != null) {
+                Log.i(TAG, "Loading MagicTouch from ${localFile.absolutePath} (${localFile.length()} bytes) delegate=$delegate")
 
-                if (bundledAsset != null) {
-                    baseBuilder.setModelAssetPath(bundledAsset)
-                } else if (localFile != null) {
-                    val mappedBuffer: MappedByteBuffer = FileInputStream(localFile).use { stream ->
-                        stream.channel.map(FileChannel.MapMode.READ_ONLY, 0L, localFile.length())
-                    }
-                    baseBuilder.setModelAssetBuffer(mappedBuffer)
+                // Strategy 1: Zero-copy FileDescriptor
+                if (tryCreateWithFd(localFile, mpDelegate)) {
+                    activeDelegate = delegate
+                    return true
                 }
 
-                val options = InteractiveSegmenterOptions.builder()
-                    .setBaseOptions(baseBuilder.build())
-                    .build()
+                // Strategy 2: MappedByteBuffer held alive until close()
+                if (tryCreateWithMappedBuffer(localFile, mpDelegate)) {
+                    activeDelegate = delegate
+                    return true
+                }
 
-                segmenter = InteractiveSegmenter.createFromOptions(context, options)
-                activeDelegate = delegate
-                return true
-            } catch (_: Throwable) {
-                segmenter = null
+                // Strategy 3: Absolute filesystem path
+                if (tryCreate("path:${localFile.absolutePath}", mpDelegate) {
+                        it.setModelAssetPath(localFile.absolutePath)
+                    }
+                ) {
+                    activeDelegate = delegate
+                    return true
+                }
             }
         }
         return false
+    }
+
+    private fun tryCreateWithFd(file: File, delegate: Delegate): Boolean {
+        var pfd: ParcelFileDescriptor? = null
+        return try {
+            pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            val fd = pfd.fd
+            val ok = tryCreate("fd:$fd", delegate) { it.setModelAssetFileDescriptor(fd) }
+            if (ok) {
+                modelPfd = pfd
+                true
+            } else {
+                pfd.close()
+                false
+            }
+        } catch (t: Throwable) {
+            runCatching { pfd?.close() }
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            Log.e(TAG, "Failed opening FD for ${file.absolutePath}", t)
+            false
+        }
+    }
+
+    private fun tryCreateWithMappedBuffer(file: File, delegate: Delegate): Boolean {
+        return try {
+            val buffer = FileInputStream(file).use { stream ->
+                stream.channel.map(FileChannel.MapMode.READ_ONLY, 0L, file.length())
+            }
+            buffer.rewind()
+            val ok = tryCreate("mmap:${file.length()}", delegate) { it.setModelAssetBuffer(buffer) }
+            if (ok) {
+                modelBuffer = buffer
+                true
+            } else {
+                false
+            }
+        } catch (t: Throwable) {
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            Log.e(TAG, "Failed mapping buffer for ${file.absolutePath}", t)
+            false
+        }
+    }
+
+    private fun tryCreate(
+        label: String,
+        delegate: Delegate,
+        configureModel: (BaseOptions.Builder) -> Unit,
+    ): Boolean {
+        return try {
+            val baseBuilder = BaseOptions.builder().setDelegate(delegate)
+            configureModel(baseBuilder)
+            val options = InteractiveSegmenterOptions.builder()
+                .setBaseOptions(baseBuilder.build())
+                .build()
+            segmenter = InteractiveSegmenter.createFromOptions(context, options)
+            lastError = null
+            Log.i(TAG, "InteractiveSegmenter initialized via $label (delegate=$delegate)")
+            true
+        } catch (t: Throwable) {
+            segmenter = null
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            Log.e(TAG, "InteractiveSegmenter init failed via $label (delegate=$delegate)", t)
+            false
+        }
     }
 
     fun bindImage(bitmap: Bitmap): Boolean {
@@ -111,8 +197,12 @@ class SubjectSegmenter(
             val mpImage = BitmapImageBuilder(argb).build()
             seg.setImage(mpImage)
             activeBitmap = argb
+            lastError = null
+            Log.i(TAG, "Bound screenshot ${argb.width}x${argb.height} to MagicTouch")
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            Log.e(TAG, "Failed to bind screenshot to MagicTouch", t)
             false
         }
     }
@@ -168,6 +258,7 @@ class SubjectSegmenter(
             val overlayMask = Bitmap.createBitmap(overlayPixels, maskW, maskH, Bitmap.Config.ARGB_8888)
             val cutout = buildFeatheredCutout(srcBitmap, confidences, maskW, maskH, bounds)
 
+            Log.i(TAG, "Segmented subject in ${elapsedMs}ms (${maskW}x${maskH}, ch=$channels)")
             SubjectResult(
                 maskOverlayBitmap = overlayMask,
                 cutoutBitmap = cutout,
@@ -177,7 +268,9 @@ class SubjectSegmenter(
                 boundsNormBottom = bounds.bottom.toFloat() / maskH.toFloat(),
                 inferenceMs = elapsedMs,
             )
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
+            Log.e(TAG, "Segmentation failed", t)
             null
         }
     }
@@ -232,5 +325,12 @@ class SubjectSegmenter(
         runCatching { segmenter?.close() }
         segmenter = null
         activeBitmap = null
+        runCatching { modelPfd?.close() }
+        modelPfd = null
+        modelBuffer = null
+    }
+
+    companion object {
+        private const val TAG = "WaveSnapSeg"
     }
 }

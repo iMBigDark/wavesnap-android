@@ -147,17 +147,25 @@ class OverlayController(
 
             // Launch MagicTouch encoder, Persian OCR + link assist, and QR scanner in parallel
             val segJob = launch {
-                val ready = withContext(Dispatchers.IO) {
+                val (ready, errMsg) = withContext(Dispatchers.IO) {
                     runCatching {
-                        segmenterExecutor.submit<Boolean> {
-                            subjectSegmenter.ensureInitialized(settings.delegate) &&
-                                subjectSegmenter.bindImage(screenshot)
+                        segmenterExecutor.submit<Pair<Boolean, String?>> {
+                            val initOk = subjectSegmenter.ensureInitialized(settings.delegate)
+                            if (!initOk) return@submit false to subjectSegmenter.lastError
+                            val boundOk = subjectSegmenter.bindImage(screenshot)
+                            boundOk to subjectSegmenter.lastError
                         }.get()
-                    }.getOrDefault(false)
+                    }.getOrElse { false to "${it.javaClass.simpleName}: ${it.message}" }
+                }
+                val hint = when {
+                    ready -> "Tap any object or text"
+                    errMsg == "MODEL_MISSING" -> "Download MagicTouch in app to lift objects"
+                    errMsg != null -> "MagicTouch error: $errMsg"
+                    else -> "MagicTouch unavailable"
                 }
                 uiState = uiState?.copy(
                     isSegmenterReady = ready,
-                    statusHint = if (ready) "Tap any object or text" else "Download MagicTouch in app to lift objects",
+                    statusHint = hint,
                 )
             }
 
@@ -183,7 +191,13 @@ class OverlayController(
     private fun handleSubjectTap(normX: Float, normY: Float) {
         val current = uiState ?: return
         if (!current.isSegmenterReady) {
-            uiState = current.copy(statusHint = "Download MagicTouch v2 in WaveSnap settings to lift objects")
+            val err = subjectSegmenter.lastError
+            val msg = when {
+                err == "MODEL_MISSING" -> "Download MagicTouch v2 in WaveSnap settings to lift objects"
+                err != null -> "MagicTouch error: $err"
+                else -> "MagicTouch is still loading…"
+            }
+            uiState = current.copy(statusHint = msg)
             return
         }
         val stroke = UserStroke(kind = current.brushKind, normalizedPoints = listOf(normX to normY))
