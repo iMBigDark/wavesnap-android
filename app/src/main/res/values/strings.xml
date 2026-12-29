@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WaveSnap</string>
+    <string name="accessibility_service_label">WaveSnap Volume Capture</string>
+    <string name="accessibility_service_description">Detects simultaneous Volume Up + Volume Down press to capture the screen locally for subject lifting, Persian OCR, links, and QR codes. All AI processing happens on your device.</string>
+    <string name="notif_channel_projection">Screen Capture Fallback</string>
+    <string name="notif_projection_title">WaveSnap screen capture ready</string>
+    <string name="notif_projection_text">Active only for Android 9–10 fallback capture.</string>
+</resources>
